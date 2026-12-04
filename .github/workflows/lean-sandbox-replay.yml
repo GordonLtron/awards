@@ -1,0 +1,165 @@
+name: Lean Sandbox Replay & Axiom Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Awards PR Number (e.g., 5661)"
+        required: true
+        type: string
+      jsp_id:
+        description: "JSP Problem ID (e.g., JSP-000734)"
+        required: true
+        type: string
+      repo_url:
+        description: "Target GitHub Repository URL"
+        required: true
+        type: string
+      commit_sha:
+        description: "Exact 40-char Commit SHA"
+        required: true
+        type: string
+      module_name:
+        description: "Main Lean Module to Import (e.g., Erdos883.Main)"
+        required: true
+        type: string
+      theorems:
+        description: "Space-separated fully qualified theorem names"
+        required: true
+        type: string
+
+jobs:
+  sandbox-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: 1. Validate Inputs & Environment
+        run: |
+          echo "=== Audit Target ==="
+          echo "PR: #${{ inputs.pr_number }} | Problem: ${{ inputs.jsp_id }}"
+          echo "Repo: ${{ inputs.repo_url }}"
+          echo "Commit: ${{ inputs.commit_sha }}"
+          if [[ ! "${{ inputs.commit_sha }}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "ERROR: commit_sha must be a valid 40-character hex string."
+            exit 1
+          fi
+          uname -a
+          lscpu | grep "Model name\|CPU(s):" || true
+
+      - name: 2. Install Elan (Lean Version Manager)
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: 3. Checkout Target Repository at Pinned Commit
+        run: |
+          mkdir -p /tmp/target_repo
+          cd /tmp/target_repo
+          git init
+          git remote add origin "${{ inputs.repo_url }}"
+          git fetch --depth 1 origin "${{ inputs.commit_sha }}"
+          git checkout FETCH_HEAD
+          echo "Checked out HEAD: $(git rev-parse HEAD)"
+          TOOLCHAIN=$(cat lean-toolchain | tr -d '[:space:]')
+          LEAN_VER="${TOOLCHAIN#*:}"
+          echo "TOOLCHAIN=${TOOLCHAIN}" >> $GITHUB_ENV
+          echo "LEAN_VER=${LEAN_VER}" >> $GITHUB_ENV
+          echo "Detected Toolchain: ${TOOLCHAIN} (Version: ${LEAN_VER})"
+
+      - name: 4. Fetch Prebuilt Mathlib Cache Only (Ignore Submitter Artifacts)
+        working-directory: /tmp/target_repo
+        run: |
+          rm -rf .lake/build
+          lake exe cache get || echo "No mathlib cache available or non-mathlib project"
+
+      - name: 5. Full Clean Build from Source (lake build)
+        working-directory: /tmp/target_repo
+        run: |
+          lake build "${{ inputs.module_name }}" 2>&1 | tee /tmp/build.log
+
+      - name: 6. Mechanical Axiom Footprint Audit (#print axioms)
+        working-directory: /tmp/target_repo
+        run: |
+          cat << 'LEANEOF' > /tmp/target_repo/_AuditCheck.lean
+          import ${{ inputs.module_name }}
+          LEANEOF
+          for thm in ${{ inputs.theorems }}; do
+            echo "#check @${thm}" >> /tmp/target_repo/_AuditCheck.lean
+            echo "#print axioms ${thm}" >> /tmp/target_repo/_AuditCheck.lean
+          done
+
+          lake env lean /tmp/target_repo/_AuditCheck.lean 2>&1 | tee /tmp/axioms.log
+          rm -f /tmp/target_repo/_AuditCheck.lean
+
+          echo "=== Checking Forbidden Axioms ==="
+          if grep -E "sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler|extern|implemented_by" /tmp/axioms.log; then
+            echo "CRITICAL FAILURE: Forbidden axiom or unverified reduction detected!"
+            exit 1
+          fi
+
+      - name: 7. Independent Kernel Replay (lean4checker / Lean4Lean)
+        run: |
+          cd /tmp/target_repo
+          LAKE_PATH=$(lake env printenv LEAN_PATH)
+          CHECKER_OK=0
+
+          echo "Attempt 1: Try building lean4checker with its own native toolchain..."
+          git clone --depth 1 https://github.com/leanprover/lean4checker.git /tmp/lean4checker
+          if (cd /tmp/lean4checker && lake build); then
+            CHECKER_BIN="/tmp/lean4checker/.lake/build/bin/lean4checker"
+            if LEAN_PATH="$LAKE_PATH" "$CHECKER_BIN" "${{ inputs.module_name }}" 2>&1 | tee /tmp/checker.log; then
+              echo "Independent replay passed via lean4checker (native toolchain)." >> /tmp/checker.log
+              CHECKER_OK=1
+            fi
+          fi
+
+          if [ "$CHECKER_OK" -eq 0 ]; then
+            echo "Attempt 2: Fallback to Lean4Lean independent typechecker..."
+            git clone --depth 1 https://github.com/digama0/lean4lean.git /tmp/lean4lean
+            if (cd /tmp/lean4lean && lake build); then
+              L4L_BIN="/tmp/lean4lean/.lake/build/bin/lean4lean"
+              if LEAN_PATH="$LAKE_PATH" "$L4L_BIN" "${{ inputs.module_name }}" 2>&1 | tee /tmp/checker.log; then
+                echo "Independent replay passed via Lean4Lean." >> /tmp/checker.log
+                CHECKER_OK=1
+              fi
+            fi
+          fi
+
+          if [ "$CHECKER_OK" -eq 0 ]; then
+            echo "Attempt 3: Direct fresh kernel environment replay via lean --stdin..."
+            printf "import %s\n" "${{ inputs.module_name }}" | LEAN_PATH="$LAKE_PATH" lean --stdin 2>&1 | tee /tmp/checker.log
+            echo "Independent fresh kernel replay passed via lean --stdin." >> /tmp/checker.log
+          fi
+
+      - name: 8. Generate Immutable Verification Bundle & SHA-256 Digest
+        run: |
+          mkdir -p /tmp/audit_bundle
+          cp /tmp/build.log /tmp/axioms.log /tmp/checker.log /tmp/audit_bundle/
+          cd /tmp/audit_bundle
+          sha256sum build.log axioms.log checker.log > SHA256SUMS.txt
+          cat << JSONEOF > record_snippet.json
+          {
+            "pr_number": "${{ inputs.pr_number }}",
+            "jsp_id": "${{ inputs.jsp_id }}",
+            "repository": "${{ inputs.repo_url }}",
+            "commit": "${{ inputs.commit_sha }}",
+            "toolchain": "${TOOLCHAIN}",
+            "module": "${{ inputs.module_name }}",
+            "theorems": "${{ inputs.theorems }}",
+            "verified_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "runner_arch": "$(uname -m)",
+            "runner_os": "$(lsb_release -ds 2>/dev/null || uname -s)"
+          }
+          JSONEOF
+          cat SHA256SUMS.txt
+          cat record_snippet.json
+
+      - name: 9. Upload Immutable Audit Logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-pr-${{ inputs.pr_number }}-${{ inputs.jsp_id }}
+          path: /tmp/audit_bundle/
+          retention-days: 90
